@@ -4,8 +4,21 @@ const fs = require("fs");
 const os = require('os');
 const path = require("path");
 const util = require('util');
-const exec = util.promisify(require("child_process").exec);
-const { encode, getDuration } = require("../silk-wasm");
+const childProcess = require("child_process");
+const exec = util.promisify(childProcess.exec);
+const execFile = util.promisify(childProcess.execFile);
+// 防止 silk-wasm 内置 Emscripten 脚本注册 process.on("uncaughtException") 导致其他插件异常带崩 QQ
+const _origProcessOn = process.on.bind(process);
+let encode, getDuration;
+try {
+    process.on = function (ev, fn) {
+        if (ev === "uncaughtException") return process;
+        return _origProcessOn(ev, fn);
+    };
+    ({ encode, getDuration } = require("../silk-wasm"));
+} finally {
+    process.on = _origProcessOn;
+}
 const crypto = require("crypto");
 
 const logger = {
@@ -21,13 +34,49 @@ const logger = {
     }
 };
 
+function resolveBinary(binName) {
+    if (os.platform() === "darwin") {
+        const candidates = [
+            path.join(os.homedir(), ".local", "bin", binName),
+            path.join("/opt/homebrew/bin", binName),
+            path.join("/usr/local/bin", binName),
+            path.join("/usr/bin", binName),
+        ];
+        for (const p of candidates) {
+            try {
+                fs.accessSync(p, fs.constants.X_OK);
+                return p;
+            } catch {}
+        }
+    }
+    return binName;
+}
+
+function buildExecEnv() {
+    if (os.platform() !== "darwin") return process.env;
+    const extra = [path.join(os.homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+    const current = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+    return { ...process.env, PATH: Array.from(new Set([...extra, ...current])).join(path.delimiter) };
+}
+
 async function convertToWAV(file, fileOutput) {
     try {
-        var { stderr } = await exec(`ffmpeg -y -i "${file}" -acodec pcm_s16le -f s16le -ac 1 -ar 24000 "${fileOutput}.wav" -loglevel error`);
+        const env = buildExecEnv();
+        const ffmpegBin = resolveBinary("ffmpeg");
+        const ffprobeBin = resolveBinary("ffprobe");
+        var { stderr } = await execFile(
+            ffmpegBin,
+            ["-y", "-i", file, "-acodec", "pcm_s16le", "-f", "s16le", "-ac", "1", "-ar", "24000", `${fileOutput}.wav`, "-loglevel", "error"],
+            { env }
+        );
         if (stderr) {
             return `An error occurred while converting ${file} to .wav. Details: ${stderr}`;
         }
-        var { stdout, stderr } = await exec(`ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate -of default=noprint_wrappers=1:nokey=1 "${file}"`);
+        var { stdout, stderr } = await execFile(
+            ffprobeBin,
+            ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-of", "default=noprint_wrappers=1:nokey=1", file],
+            { env }
+        );
         if (stderr) {
             return `An error occurred while obtaining the sample rate. Details: ${stderr}`;
         }
@@ -147,6 +196,10 @@ ipcMain.handle("LiteLoader.text_to_speech.getSilk", async (event, filePath) => {
             const fileBuffer = fs.readFileSync(`${pttPath}/${fileName}`)
             hash.update(fileBuffer)
             const fileMd5 = hash.digest('hex')
+            // 编码完成后清理 dataPath 内的临时中间 .wav 文件，避免长期堆积
+            if (path.extname(filePath).toLowerCase() === ".wav" && path.resolve(filePath).startsWith(path.resolve(dataPath) + path.sep)) {
+                try { fs.unlinkSync(filePath); } catch {}
+            }
             return {
                 path: `${pttPath}/${fileName}`,
                 duration: silk.duration,
